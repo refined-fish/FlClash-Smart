@@ -26,6 +26,7 @@ permissions:
 
 env:
   FLUTTER_VERSION: '3.50.3'
+  GO_VERSION: '1.27.3'
   NDK_VERSION: r28c
   CA_BUNDLE: cacert-2026-09-25.pem
   CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
@@ -145,8 +146,9 @@ jobs:
         run: |
           RUST_VER=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' flclash/concord/rust-toolchain.toml)
           echo "Installing Rust toolchain: $RUST_VER"
-          rustup toolchain install "$RUST_VER" --profile minimal --target x86_64-pc-windows-msvc
+          rustup toolchain install "$RUST_VER" --profile minimal
           rustup default "$RUST_VER"
+          rustup target add x86_64-pc-windows-msvc
           rustc --version
           cargo --version
 
@@ -160,10 +162,18 @@ jobs:
             flclash/plugins/native/rust
           cache-directories: flclash/.dart_tool/hooks_runner
 
+      - name: Resolve Go Toolchain Version
+        id: go-ver
+        shell: bash
+        run: |
+          TC=$(sed -n 's/^toolchain go\([0-9.]*\).*/\1/p' flclash/concord/crates/tsnet/go/go.mod)
+          echo "version=${TC:-$GO_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Go version: ${TC:-$GO_VERSION}"
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: flclash/concord/crates/tsnet/go/go.mod
+          go-version: ${{ steps.go-ver.outputs.version }}
           cache-dependency-path: flclash/concord/crates/tsnet/go/go.sum
 
       # Use channel: master with pinned tag on Windows to bypass Git-for-Windows missing unzip
@@ -245,7 +255,7 @@ jobs:
           EOF
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -259,15 +269,15 @@ jobs:
           link-to-sdk: true
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Setup Rust Toolchain
         run: |
           RUST_VER=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' flclash/concord/rust-toolchain.toml)
           echo "Installing Rust toolchain: $RUST_VER"
-          rustup toolchain install "$RUST_VER" --profile minimal \
-            --target aarch64-linux-android armv7-linux-androideabi x86_64-linux-android x86_64-unknown-linux-gnu
+          rustup toolchain install "$RUST_VER" --profile minimal
           rustup default "$RUST_VER"
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android x86_64-unknown-linux-gnu
           rustc --version
           cargo --version
 
@@ -281,10 +291,17 @@ jobs:
             flclash/plugins/native/rust
           cache-directories: flclash/.dart_tool/hooks_runner
 
+      - name: Resolve Go Toolchain Version
+        id: go-ver
+        run: |
+          TC=$(sed -n 's/^toolchain go\([0-9.]*\).*/\1/p' flclash/concord/crates/tsnet/go/go.mod)
+          echo "version=${TC:-$GO_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Go version: ${TC:-$GO_VERSION}"
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: flclash/concord/crates/tsnet/go/go.mod
+          go-version: ${{ steps.go-ver.outputs.version }}
           cache-dependency-path: flclash/concord/crates/tsnet/go/go.sum
 
       - name: Setup Flutter
