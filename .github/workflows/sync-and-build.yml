@@ -3,6 +3,11 @@ name: Sync & Build FlClash Smart
 on:
   workflow_dispatch:
     inputs:
+      upstream_tag:
+        description: '指定上游 FlClash Tag（留空则自动拉取最新正式版 Release）'
+        type: string
+        required: false
+        default: ''
       force_build:
         description: '是否强制重新构建（即使该版本 Release 已存在）'
         type: boolean
@@ -20,65 +25,64 @@ permissions:
   contents: write
 
 env:
-  FLUTTER_VERSION: '3.47.6'
-  GO_VERSION: '1.27.1'
+  FLUTTER_VERSION: '3.50.3'
   NDK_VERSION: r28c
+  CA_BUNDLE: cacert-2026-09-25.pem
+  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
 
 jobs:
   check:
-    name: Check Upstream Updates
+    name: Check Upstream Release
     runs-on: ubuntu-latest
     outputs:
       need_build: ${{ steps.check.outputs.need_build }}
       target_tag: ${{ steps.check.outputs.target_tag }}
       upstream_tag: ${{ steps.check.outputs.upstream_tag }}
-      smart_version: ${{ steps.check.outputs.smart_version }}
-      smart_commit: ${{ steps.check.outputs.smart_commit }}
+      app_version: ${{ steps.check.outputs.app_version }}
 
     steps:
-      - name: Checkout Current Repo
-        uses: actions/checkout@v4
-
-      - name: Check Upstream Releases
+      - name: Check Upstream Tag & Compute Version
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.upstream_tag }}
+          FORCE_BUILD: ${{ github.event.inputs.force_build }}
         run: |
-          set -e
+          set -euo pipefail
 
-          # 1. 获取 FlClash 官方最新 Release Tag
-          UPSTREAM_TAG=$(gh api repos/chen08209/FlClash/releases/latest --jq .tag_name)
+          if [ -n "$INPUT_TAG" ]; then
+            UPSTREAM_TAG="$INPUT_TAG"
+          else
+            UPSTREAM_TAG=$(gh api repos/concord-net/FlClash/releases/latest --jq .tag_name)
+          fi
           echo "Upstream FlClash Tag: $UPSTREAM_TAG"
 
-          # 2. 获取 vernesong Smart 内核版本 (覆盖式发布的 Prerelease-Alpha)
-          SMART_VERSION=$(curl -sL https://github.com/vernesong/mihomo/releases/download/Prerelease-Alpha/version.txt | tr -d '[:space:]' || true)
-          echo "Smart Version: $SMART_VERSION"
-
-          SMART_COMMIT=$(echo "$SMART_VERSION" | grep -oE '[0-9a-f]{7,}' | head -n 1 || true)
-          if [ -z "$SMART_COMMIT" ]; then
-            echo "Fallback: Querying vernesong/mihomo Alpha commit via API..."
-            SMART_COMMIT=$(gh api repos/vernesong/mihomo/commits/Alpha --jq '.sha[0:7]')
-            SMART_VERSION="alpha-smart-${SMART_COMMIT}"
+          if [[ ! "$UPSTREAM_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Tag $UPSTREAM_TAG is not a stable vX.Y.Z release tag"
+            exit 1
           fi
-          echo "Smart Commit SHA: $SMART_COMMIT"
+          VER_NAME="${BASH_REMATCH[1]}"
+          TARGET_TAG="$UPSTREAM_TAG"
 
-          # 3. 构造组合版本 Tag
-          TARGET_TAG="${UPSTREAM_TAG}-smart-${SMART_COMMIT}"
-          echo "Target Release Tag: $TARGET_TAG"
+          # 计算递增 build number，确保 Android 覆盖安装 versionCode 单调递增
+          PUBSPEC_CONTENT=$(gh api "repos/concord-net/FlClash/contents/pubspec.yaml?ref=${UPSTREAM_TAG}" --jq .content | tr -d '\n' | base64 -d)
+          COMMITTED_BUILD=$(echo "$PUBSPEC_CONTENT" | sed -n 's/^version: .*+\([0-9]*\)$/\1/p')
+          BUILD_NUM=$(date -u +%Y%m%d%H)
+          if (( BUILD_NUM <= ${COMMITTED_BUILD:-0} )); then
+            BUILD_NUM=$(( COMMITTED_BUILD + 1 ))
+          fi
+          APP_VERSION="${VER_NAME}+${BUILD_NUM}"
+          echo "Resolved App Version: $APP_VERSION"
 
-          # 4. 判断是否已存在该版本的 Release
-          EXISTS=$(gh release view "$TARGET_TAG" --json tagName --jq .tagName 2>/dev/null || true)
-          FORCE="${{ github.event.inputs.force_build }}"
-
-          if [ "$EXISTS" = "$TARGET_TAG" ] && [ "$FORCE" != "true" ]; then
+          EXISTS=$(gh release view "$TARGET_TAG" --repo "${{ github.repository }}" --json tagName --jq .tagName 2>/dev/null || true)
+          if [ "$EXISTS" = "$TARGET_TAG" ] && [ "$FORCE_BUILD" != "true" ]; then
             echo "Release $TARGET_TAG already exists and force_build is false. Skipping."
-            echo "need_build=false" >> $GITHUB_OUTPUT
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "need_build=true" >> $GITHUB_OUTPUT
-            echo "target_tag=$TARGET_TAG" >> $GITHUB_OUTPUT
-            echo "upstream_tag=$UPSTREAM_TAG" >> $GITHUB_OUTPUT
-            echo "smart_version=$SMART_VERSION" >> $GITHUB_OUTPUT
-            echo "smart_commit=$SMART_COMMIT" >> $GITHUB_OUTPUT
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+            echo "target_tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
+            echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+            echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
           fi
 
   build-windows:
@@ -87,99 +91,111 @@ jobs:
     if: needs.check.outputs.need_build == 'true' && (github.event.inputs.build_target == 'all' || github.event.inputs.build_target == 'windows' || !github.event.inputs.build_target)
     runs-on: windows-2022
     steps:
-      - name: Enable git long paths and LF line endings
+      - name: Configure Git (longpaths, LF, HTTPS submodules)
+        shell: bash
         run: |
           git config --global core.longpaths true
           git config --global core.autocrlf false
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
 
       - name: Checkout Current Repo
         uses: actions/checkout@v4
 
-      - name: Add Inno Setup to PATH
+      - name: Clone Upstream FlClash (with Concord Submodule)
         shell: bash
-        run: echo "C:/Program Files (x86)/Inno Setup 6" >> $GITHUB_PATH
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          APP_VERSION: ${{ needs.check.outputs.app_version }}
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_TAG" --recurse-submodules --shallow-submodules https://github.com/concord-net/FlClash.git flclash
+          sed "s/^version: .*/version: $APP_VERSION/" flclash/pubspec.yaml > flclash/pubspec.yaml.tmp
+          mv flclash/pubspec.yaml.tmp flclash/pubspec.yaml
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.x'
 
-      - name: Clone and Patch FlClash
+      - name: Apply Customizations & Prefetch GEO Assets
         shell: bash
-        env:
-          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
         run: |
-          git clone --depth 1 --branch "$UPSTREAM_TAG" https://github.com/chen08209/FlClash.git flclash
-          # 修改客户端内更新监听地址为 refined-fish/FlClash-Smart
           python scripts/patch_source.py flclash refined-fish/FlClash-Smart
 
-      - name: Integrate Smart Core
+      - name: Fetch CA Certificates
         shell: bash
         run: |
-          cd flclash/core
-          git clone --depth 50 --branch FlClash https://github.com/chen08209/Clash.Meta.git Clash.Meta
-          cd Clash.Meta
-          git remote add vernesong https://github.com/vernesong/mihomo.git
-          git fetch --depth 50 vernesong Alpha
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git merge --no-commit --no-ff vernesong/Alpha || true
-          python "$GITHUB_WORKSPACE/scripts/resolve_conflicts.py" .
-          go mod tidy || true
-          git add -A
-          git commit -m "Merge vernesong/mihomo Alpha into FlClash"
-          cd ..
-          GO_VER=$(go version | awk '{print $3}' | sed 's/go//' | cut -d. -f1,2)
-          go mod edit -go="$GO_VER" go.mod
-          go mod tidy
+          bundle=flclash/concord/assets/ca-certificates.crt
+          mkdir -p "$(dirname "$bundle")"
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
-      - name: Fetch CA certificates
+      - name: Setup Windows Build Dependencies (NASM, Inno Setup, LLVM, MinGW)
         shell: bash
         run: |
-          bundle=flclash/core/Clash.Meta/component/ca/ca-certificates.crt
-          mkdir -p $(dirname "$bundle")
-          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/cacert-2026-09-25.pem"
+          choco install nasm --no-progress -y > /dev/null
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'C:/Program Files (x86)/Inno Setup 6' >> "$GITHUB_PATH"
+          if ! command -v gcc >/dev/null 2>&1 && [ -d 'C:\mingw64\bin' ]; then
+            echo 'C:\mingw64\bin' >> "$GITHUB_PATH"
+          fi
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Setup Rust Toolchain
+        shell: bash
+        run: |
+          RUST_VER=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' flclash/concord/rust-toolchain.toml)
+          echo "Installing Rust toolchain: $RUST_VER"
+          rustup toolchain install "$RUST_VER" --profile minimal --target x86_64-pc-windows-msvc
+          rustup default "$RUST_VER"
+          rustc --version
+          cargo --version
+
+      - name: Setup Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-amd64
+          workspaces: |
+            flclash/concord
+            flclash/services/helper
+            flclash/plugins/native/rust
+          cache-directories: flclash/.dart_tool/hooks_runner
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: flclash/concord/crates/tsnet/go/go.mod
+          cache-dependency-path: flclash/concord/crates/tsnet/go/go.sum
+
+      # Use channel: master with pinned tag on Windows to bypass Git-for-Windows missing unzip
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: master
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
 
       - name: Get Flutter Dependencies
         shell: bash
+        working-directory: flclash
         run: |
-          cd flclash
+          flutter --version
           flutter pub get
 
       - name: Build Windows Packages (Setup .exe & Portable .zip)
         shell: bash
+        working-directory: flclash
+        env:
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
         run: |
-          cd flclash
-          dart setup.dart windows --env stable -v
-
-      - name: Collect Windows Artifacts
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp -r flclash/dist/* dist/
-          # 提取单独的 FlClashCore.exe 方便已有用户直接替换
-          if [ -f flclash/libclash/windows/FlClashCore.exe ]; then
-            cp flclash/libclash/windows/FlClashCore.exe dist/FlClashCore-windows-amd64.exe
-          fi
+          dart tool/package.dart windows --tag "$TARGET_TAG" --env stable -v
           ls -lh dist/
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: windows-assets
-          path: dist/
+          name: artifact-windows-amd64
+          path: flclash/dist/
+          overwrite: true
 
   build-android:
     name: Build Android (APKs)
@@ -187,19 +203,52 @@ jobs:
     if: needs.check.outputs.need_build == 'true' && (github.event.inputs.build_target == 'all' || github.event.inputs.build_target == 'android' || !github.event.inputs.build_target)
     runs-on: ubuntu-latest
     steps:
+      - name: Configure Git (HTTPS submodules)
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+
       - name: Checkout Current Repo
         uses: actions/checkout@v4
+
+      - name: Clone Upstream FlClash (with Concord Submodule)
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          APP_VERSION: ${{ needs.check.outputs.app_version }}
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_TAG" --recurse-submodules --shallow-submodules https://github.com/concord-net/FlClash.git flclash
+          sed -i "s/^version: .*/version: $APP_VERSION/" flclash/pubspec.yaml
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Apply Customizations & Prefetch GEO Assets
+        run: |
+          python3 scripts/patch_source.py flclash refined-fish/FlClash-Smart
+
+      - name: Fetch CA Certificates
+        run: |
+          bundle=flclash/concord/assets/ca-certificates.crt
+          mkdir -p "$(dirname "$bundle")"
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Setup Android Signing
+        run: |
+          cp scripts/release.jks flclash/android/app/keystore.jks
+          chmod 600 flclash/android/app/keystore.jks
+          cat <<EOF >> flclash/android/local.properties
+          keyAlias=flclash
+          storePassword=flclash123
+          keyPassword=flclash123
+          EOF
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
 
       - name: Setup NDK
         uses: nttld/setup-ndk@v1
@@ -212,6 +261,32 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Setup Rust Toolchain
+        run: |
+          RUST_VER=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' flclash/concord/rust-toolchain.toml)
+          echo "Installing Rust toolchain: $RUST_VER"
+          rustup toolchain install "$RUST_VER" --profile minimal \
+            --target aarch64-linux-android armv7-linux-androideabi x86_64-linux-android x86_64-unknown-linux-gnu
+          rustup default "$RUST_VER"
+          rustc --version
+          cargo --version
+
+      - name: Setup Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-apks
+          workspaces: |
+            flclash/concord
+            flclash/android/core/jni
+            flclash/plugins/native/rust
+          cache-directories: flclash/.dart_tool/hooks_runner
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: flclash/concord/crates/tsnet/go/go.mod
+          cache-dependency-path: flclash/concord/crates/tsnet/go/go.sum
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -219,152 +294,141 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-
-      - name: Clone and Patch FlClash
-        shell: bash
-        env:
-          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
-        run: |
-          git clone --depth 1 --branch "$UPSTREAM_TAG" https://github.com/chen08209/FlClash.git flclash
-          # 修改客户端内更新监听地址为 refined-fish/FlClash-Smart
-          python3 scripts/patch_source.py flclash refined-fish/FlClash-Smart
-
-      - name: Setup Android Signing
-        shell: bash
-        run: |
-          cp scripts/release.jks flclash/android/app/keystore.jks
-          cat <<EOF > flclash/android/local.properties
-          sdk.dir=$ANDROID_HOME
-          keyAlias=flclash
-          storePassword=flclash123
-          keyPassword=flclash123
-          EOF
-
-      - name: Integrate Smart Core
-        shell: bash
-        run: |
-          cd flclash/core
-          git clone --depth 50 --branch FlClash https://github.com/chen08209/Clash.Meta.git Clash.Meta
-          cd Clash.Meta
-          git remote add vernesong https://github.com/vernesong/mihomo.git
-          git fetch --depth 50 vernesong Alpha
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git merge --no-commit --no-ff vernesong/Alpha || true
-          python3 "$GITHUB_WORKSPACE/scripts/resolve_conflicts.py" .
-          go mod tidy || true
-          git add -A
-          git commit -m "Merge vernesong/mihomo Alpha into FlClash"
-          cd ..
-          GO_VER=$(go version | awk '{print $3}' | sed 's/go//' | cut -d. -f1,2)
-          go mod edit -go="$GO_VER" go.mod
-          go mod tidy
-
-      - name: Fetch CA certificates
-        shell: bash
-        run: |
-          bundle=flclash/core/Clash.Meta/component/ca/ca-certificates.crt
-          mkdir -p $(dirname "$bundle")
-          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/cacert-2026-09-25.pem"
-
       - name: Get Flutter Dependencies
-        shell: bash
+        working-directory: flclash
         run: |
-          cd flclash
+          flutter --version
           flutter pub get
 
       - name: Build Android Packages
-        shell: bash
+        working-directory: flclash
         env:
           ANDROID_NDK_HOME: ${{ steps.build-ndk.outputs.ndk-path }}
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
         run: |
-          cd flclash
-          dart setup.dart android --env stable -v
-
-      - name: Collect Android Artifacts
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp -r flclash/dist/* dist/
+          dart tool/package.dart android --tag "$TARGET_TAG" --env stable -v
           ls -lh dist/
 
       - name: Upload Android Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: android-assets
-          path: dist/
+          name: artifact-android
+          path: flclash/dist/
+          overwrite: true
 
   release:
     name: Publish GitHub Release
     needs: [check, build-windows, build-android]
-    if: always() && needs.check.outputs.need_build == 'true' && (needs.build-windows.result == 'success' || needs.build-android.result == 'success')
+    if: always() && needs.check.outputs.need_build == 'true' && (needs.build-windows.result == 'success' || needs.build-android.result == 'success') && needs.build-windows.result != 'failure' && needs.build-android.result != 'failure'
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Fetch Existing Release Assets
-        shell: bash
+      - name: Fetch Existing Release Assets (for partial rebuild merge)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
         run: |
-          mkdir -p dist
-          # 下载该 Tag 已发布的其它架构资产，确保合并发布与重新计算全量 SHA256SUMS
-          gh release download "${{ needs.check.outputs.target_tag }}" --repo "${{ github.repository }}" -D dist/ --clobber || true
-          rm -f dist/SHA256SUMS.txt
+          mkdir -p existing
+          gh release download "$TARGET_TAG" --repo "${{ github.repository }}" -D existing/ --clobber || true
 
-      - name: Download Artifacts
+      - name: Download Newly Built Artifacts
         uses: actions/download-artifact@v4
         with:
-          path: dist/
-          pattern: '*-assets'
-          merge-multiple: true
+          path: artifacts/
+          pattern: 'artifact-*'
 
-      - name: Generate Checksums
-        shell: bash
+      - name: Merge Manifests & Generate Verified Checksums
+        env:
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
         run: |
-          cd dist
-          find . -mindepth 2 -type f -exec mv -t . {} + 2>/dev/null || true
-          find . -mindepth 1 -type d -empty -delete 2>/dev/null || true
-          rm -f SHA256SUMS.txt
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          python3 - <<'PY'
+          import glob
+          import hashlib
+          import json
+          import os
+          import shutil
+          import sys
+
+          tag = os.environ["TARGET_TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+          checksums_name = f"FlClash-{version}-SHA256SUMS"
+          os.makedirs("dist", exist_ok=True)
+
+          entries_by_name: dict[str, dict] = {}
+
+          def load_dir(d: str):
+              manifest_path = os.path.join(d, "manifest.json")
+              if not os.path.exists(manifest_path):
+                  return
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              for entry in data.get("artifacts", []):
+                  name = entry["name"]
+                  src = os.path.join(d, name)
+                  if not os.path.exists(src):
+                      continue
+                  digest = hashlib.sha256(open(src, "rb").read()).hexdigest()
+                  if digest != entry["sha256"]:
+                      raise RuntimeError(f"SHA256 mismatch for {src}: {digest} != {entry['sha256']}")
+                  shutil.copy2(src, os.path.join("dist", name))
+                  entries_by_name[name] = entry
+
+          # 1. Load existing release assets first (if doing single-platform rebuild)
+          load_dir("existing")
+          # 2. Override/merge with newly built platform artifacts
+          for art_dir in sorted(glob.glob("artifacts/artifact-*")):
+              load_dir(art_dir)
+
+          if not entries_by_name:
+              print("Error: No release artifacts found to publish!", file=sys.stderr)
+              sys.exit(1)
+
+          sorted_entries = [entries_by_name[k] for k in sorted(entries_by_name.keys())]
+          checksum_lines = "".join(f"{e['sha256']}  {e['name']}\n" for e in sorted_entries)
+
+          with open(os.path.join("dist", checksums_name), "w", encoding="utf-8", newline="\n") as f:
+              f.write(checksum_lines)
+
+          with open(os.path.join("dist", "manifest.json"), "w", encoding="utf-8", newline="\n") as f:
+              json.dump({"checksums": checksums_name, "artifacts": sorted_entries}, f, indent=2)
+              f.write("\n")
+
+          print(f"=== Generated {checksums_name} ===")
+          print(checksum_lines, end="")
+          PY
+          ls -lh dist/
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.check.outputs.target_tag }}
-          name: FlClash ${{ needs.check.outputs.upstream_tag }} (Smart Core ${{ needs.check.outputs.smart_commit }})
+          name: FlClash ${{ needs.check.outputs.upstream_tag }} (Smart Edition)
+          make_latest: true
           body: |
-            ## FlClash Smart Release
+            ## FlClash ${{ needs.check.outputs.upstream_tag }} (Smart Edition)
 
-            此版本基于上游官方 [chen08209/FlClash](https://github.com/chen08209/FlClash) **${{ needs.check.outputs.upstream_tag }}**。
-            已通过 GitHub Actions 全自动交叉编译，并将内置内核替换为 **vernesong Smart 内核**（智能策略组 / Smart Group 支持）。
-            
-            已将客户端内部的更新地址原生修改为监听本仓库 **refined-fish/FlClash-Smart**，后续有新版本发布时，客户端可直接检测并下载更新！
+            此版本基于上游官方 [concord-net/FlClash](https://github.com/concord-net/FlClash) **${{ needs.check.outputs.upstream_tag }}** 构建，内置全新 Rust **Concord 内核**（原生支持 `type: smart` 智能策略组、低内存占用与内置用户态 TUN 栈）。
 
-            ### 📦 版本信息
-            - **FlClash 上游版本**: `${{ needs.check.outputs.upstream_tag }}`
-            - **Smart 内核版本**: `${{ needs.check.outputs.smart_version }}` (Commit `${{ needs.check.outputs.smart_commit }}`)
-            - **内核特性**: 支持 `type: smart` 策略组、LightGBM 机器学习模型、智能动态优选线路
+            客户端更新检测源已原生指向本仓库 **refined-fish/FlClash-Smart**，支持应用内一键检查更新、SHA256 校验与覆盖安装。
 
-            ### 🚀 安装与下载指南
-            * **Windows 用户**：
-              - **安装包（直接安装运行）**：下载 `FlClash-*-windows-amd64-setup.exe`，双击即可直接安装并启动。
-              - **便携版**：下载 `FlClash-*-windows-amd64.zip`，解压即可运行。
-            * **Android 用户**：
-              - **主流 64 位手机（推荐）**：下载并安装 `FlClash-*-android-arm64-v8a.apk`。
-              - **32 位老旧设备**：下载 `FlClash-*-android-armeabi-v7a.apk`。
-              - **电脑模拟器/平板 (x86_64)**：下载 `FlClash-*-android-x86_64.apk`。
-            * **已有客户端单独替换内核**：
-              - 可直接下载 `FlClashCore-windows-amd64.exe`，重命名为 `FlClashCore.exe` 并替换现有安装目录中的文件。
+            ### ✨ 本仓库定制默认项
+            - **默认网络接管**：桌面端默认开启虚拟网卡 (`TUN`)、关闭系统代理；Android 默认关闭 VPN 系统代理、开启 `IPv6` 与 `DNS 劫持`。
+            - **统计与日志**：默认开启「仅统计代理流量」与「日志捕获」。
+            - **Geo 资源加速与预置**：`MMDB` / `ASN` / `GEOSITE` 默认接入 `https://v6.gh-proxy.org/` 加速镜像，自动更新周期设为 `168` 小时（7 天）；安装包已预置最新全套 GEO 数据库并在首次启动自动释放。
+
+            ### 🚀 下载与安装指南
+            * **Windows (x64)**：
+              - **安装版（推荐，支持应用内自动覆盖更新）**：`FlClash-*-windows-amd64-setup.exe`
+              - **便携版**：`FlClash-*-windows-amd64-portable.zip`
+            * **Android**：
+              - **主流 64 位手机（推荐）**：`FlClash-*-android-arm64.apk`
+              - **32 位老旧设备**：`FlClash-*-android-armv7.apk`
+              - **模拟器 / x86_64 设备**：`FlClash-*-android-amd64.apk`
 
             ### 🔒 文件校验 (SHA256)
-            详见附件 `SHA256SUMS.txt`。
+            详见附件 `FlClash-*-SHA256SUMS`。
           files: dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
